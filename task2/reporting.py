@@ -40,13 +40,17 @@ def write(path, rows):
 
 def read_tables(root):
     tables = defaultdict(list)
+    linear_recovery = (root / "part_B_previous_config.json").is_file()
     for path in sorted(root.glob("*/*.jsonl")):
         if path.parent.name not in "ABC" or len(path.parent.name) != 1:
             continue
         lines = path.read_text(encoding="utf-8").splitlines()
         for idx, line in enumerate(lines):
             try:
-                tables[path.stem].append(json.loads(line))
+                row = json.loads(line)
+                if linear_recovery and row.get("architecture") == "linear" and row.get("linear_accumulation") != "fp32":
+                    continue  # Keep the failed attempt in the raw log, outside the report tables.
+                tables[path.stem].append(row)
             except json.JSONDecodeError:
                 if idx != len(lines) - 1:
                     raise

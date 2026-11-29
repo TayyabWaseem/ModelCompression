@@ -15,6 +15,9 @@ from task2 import attention, mqar
 from task2.reporting import export, read_tables
 
 
+LINEAR_OVERFLOW_REVISION = "9911dcccf08df5e0f40a15c32e26b5d786b95fcb"
+
+
 def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None
 
@@ -53,16 +56,29 @@ def main():
         "A": lambda: {},
         "B": lambda: {"generator_sha256": sha(args.course_generator), "dev_sha256": sha(args.course_dev),
                       "test_sha256": sha(args.course_test), "course_master_seed": 6304,
-                      "training_index_stride_per_seed": 1_000_000},
-        "C": lambda: {"retrieval_sha256": sha(args.retrieval), "model": args.model, "revision": args.revision},
+                      "training_index_stride_per_seed": 1_000_000, "linear_accumulation": "fp32"},
+        "C": lambda: {"retrieval_sha256": sha(args.retrieval), "model": args.model, "revision": args.revision,
+                      "answer_scoring_format": "bare_digits"},
     }
     for part in ("ABC" if args.part == "all" else args.part):
         cfg_path = root / f"part_{part}_config.json"
         effective = dict(config, **signatures[part]())
-        if cfg_path.exists() and json.loads(cfg_path.read_text(encoding="utf-8")) != effective:
-            raise RuntimeError(f"Part {part} settings changed. Use a fresh output folder.")
-        cfg_path.write_text(json.dumps(effective, indent=2), encoding="utf-8")
         marker = root / f"part_{part}_complete.json"
+        if cfg_path.exists():
+            prior = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if prior != effective:
+                comparable = dict(effective, code_revision=LINEAR_OVERFLOW_REVISION)
+                if part == "B":
+                    comparable.pop("linear_accumulation")
+                if part != "B" or prior != comparable or marker.exists():
+                    raise RuntimeError(f"Part {part} settings changed. Use a fresh output folder.")
+                completed = read_tables(root).get("mqar_runs_completed", [])
+                if any(r["architecture"] == "linear" for r in completed):
+                    raise RuntimeError("This archive already contains old linear runs. Use a fresh output folder.")
+                (root / "part_B_previous_config.json").write_text(json.dumps(prior, indent=2), encoding="utf-8")
+                print("Resuming the old Part B archive with FP32 linear attention; completed runs will be reused.",
+                      flush=True)
+        cfg_path.write_text(json.dumps(effective, indent=2), encoding="utf-8")
         if marker.exists():
             print(f"Part {part} already complete", flush=True)
             continue

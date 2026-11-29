@@ -241,6 +241,7 @@ def run(output, root, args, finished=()):
             model = Recall().cuda()
             meta = {"run": tag, "architecture": arch, "train_load": k, "train_regime": train_regime, "seed": seed}
             meta["trainable_parameters"] = sum(p.numel() for p in model.parameters())
+            meta["linear_accumulation"] = "fp32" if kind == "linear" else None
             direction = None
             if arch == "curriculum":
                 near, far = baseline_dev[seed]

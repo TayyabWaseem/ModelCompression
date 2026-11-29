@@ -22,6 +22,12 @@ Part B requires 42 runs and 189,000 optimizer updates. On the local CPU, the sta
 
 If the session window is short, set `PARTS` to `A`, `B`, or `C`. Set `MAX_NEW_MQAR_RUNS=14` to finish one seed per fresh session and retain within-seed reuse. Reattach the ZIP as a Kaggle Input and set `PREVIOUS_ZIP` to use it in another session with the same inputs, code revision, GPU type and package versions. Smoke runs use a separate output folder and reduce lengths, repetitions and updates.
 
+### Recover the incomplete Part B archive from revision `9911dcc`
+
+Set `PARTS='B'` and point `PREVIOUS_ZIP` at the original results archive. The runner accepts that specific incomplete Part B config when the data hashes, device and package versions still match and the archive has no completed old linear runs. It reuses completed dense and local checkpoints, restarts the failed linear run from its initial seed, and preserves the original logs and config as evidence. Old partial linear measurements are excluded from the refreshed report tables. Completed A and C files stay in the archive.
+
+Revision `9911dcc` scored the Part C answer likelihood on a space followed by the five digits. The corrected runner uses the bare five digits. If you need corrected Part C NLL and teacher-forced KL, run `PARTS='C'` in a separate fresh output directory. Existing retrieval accuracy, storage, and timing measurements are unaffected by that teacher-forcing string.
+
 ## Measurements and implementation
 
 Part A records actual PyTorch SDPA dispatch from its profiler, full forward/backward cost, and feasible FP32 reference comparisons. The Python tiling implementation uses autograd and can retain intermediates in backward. Part B uses dense masked SDPA for local/dilated attention and computes ELU+1 kernel attention using block prefix states. The curriculum uses the worse near/far development regime of the matching dense K=16 seed for its first 1,500 updates, then the usual mixed stream. It adds no model parameters or persistent state.

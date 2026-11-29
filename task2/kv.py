@@ -345,7 +345,7 @@ def run(output, args, completed=()):
         answer = str(row["answer"])
         if not re.fullmatch(r"\d{5}", answer):
             raise ValueError(f"Expected a five-digit gold string for {row['id']}")
-        target = tokenizer(" " + answer, add_special_tokens=False)["input_ids"]
+        target = tokenizer(answer, add_special_tokens=False)["input_ids"]
         tokenization_seconds = time.perf_counter() - tokenize_start
         torch.cuda.reset_peak_memory_stats()
         start = start_clock()

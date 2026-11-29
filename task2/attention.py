@@ -43,18 +43,22 @@ def tiled(q, k, v, tile=512):
 
 def linear(q, k, v, block=32):
     """Exact ELU+1 kernel using block totals and causal within-block scores."""
-    length, dim = q.shape[-2:]
-    padding = (-length) % block
-    q, k = [F.elu(x.float()) + 1 for x in (q, k)]
-    q, k, v = [F.pad(x, (0, 0, 0, padding)).unflatten(-2, (-1, block))
-               for x in (q, k, v.float())]
-    totals = k.transpose(-2, -1) @ v
-    prior = F.pad(totals.cumsum(-3)[..., :-1, :, :], (0, 0, 0, 0, 1, 0))
-    sums = k.sum(-2)
-    prior_z = F.pad(sums.cumsum(-2)[..., :-1, :], (0, 0, 1, 0))
-    score = (q @ k.transpose(-2, -1)).tril()
-    y = (q @ prior + score @ v) / ((q @ prior_z.unsqueeze(-1)) + score.sum(-1, keepdim=True) + 1e-6)
-    return y.flatten(-3, -2)[..., :length, :]
+    # Casting the inputs alone does not help inside an autocast region: matmul
+    # would cast them back down, and the unnormalized numerator can overflow.
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        length = q.shape[-2]
+        padding = (-length) % block
+        q, k = [F.elu(x.float()) + 1 for x in (q, k)]
+        q, k, v = [F.pad(x, (0, 0, 0, padding)).unflatten(-2, (-1, block))
+                   for x in (q, k, v.float())]
+        totals = k.transpose(-2, -1) @ v
+        prior = F.pad(totals.cumsum(-3)[..., :-1, :, :], (0, 0, 0, 0, 1, 0))
+        sums = k.sum(-2)
+        prior_z = F.pad(sums.cumsum(-2)[..., :-1, :], (0, 0, 1, 0))
+        score = (q @ k.transpose(-2, -1)).tril()
+        numerator = q @ prior + score @ v
+        denominator = q @ prior_z.unsqueeze(-1) + score.sum(-1, keepdim=True)
+        return (numerator / (denominator + 1e-6)).flatten(-3, -2)[..., :length, :]
 
 
 def operator(q, k, v, kind, mask=None):
