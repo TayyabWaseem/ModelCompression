@@ -23,7 +23,7 @@ from task1.compression import (
     eligible_modules, packed_model_bytes, pruning_curves, quant_error_curves,
     wanda_score_histograms,
 )
-from task1.data import find_manifest, read_rows, tokens_for_row
+from task1.data import find_manifest, find_revision_lock, read_rows, tokens_for_row
 from task1.evaluate import hellaswag, latency_profile, perplexity, prepare_hellaswag
 from task1.reporting import export_results
 
@@ -90,7 +90,7 @@ def main():
     parser.add_argument("--data-root", default=os.environ.get("PA4_DATA_ROOT", "data/atml-pa4-datasets"))
     parser.add_argument("--output-dir", default=os.environ.get("PA4_OUTPUT_DIR", "outputs/task1"))
     parser.add_argument("--model-id", default=MODEL_ID)
-    parser.add_argument("--revision", default=os.environ.get("PA4_MODEL_REVISION", "main"))
+    parser.add_argument("--revision", default=os.environ.get("PA4_MODEL_REVISION"))
     parser.add_argument("--seed", type=int, default=6304)
     parser.add_argument("--only", default="", help="Comma-separated condition names; default runs every required condition")
     parser.add_argument("--resume", action="store_true", help="Skip conditions with an existing completed result JSON")
@@ -109,6 +109,16 @@ def main():
     seed_all(args.seed)
 
     paths = {k: find_manifest(data_root, k) for k in ("calibration", "development", "wikitext", "c4", "hellaswag")}
+    lock_path = find_revision_lock(data_root)
+    source_lock = json.loads(lock_path.read_text(encoding="utf-8")) if lock_path else None
+    if not source_lock and any(path.name.endswith("_locked.jsonl.gz") for path in paths.values()):
+        raise FileNotFoundError("Keep the course local_source_revisions.json alongside the prepared manifests")
+    if source_lock and args.model_id == MODEL_ID:
+        locked_revision = source_lock["revisions"]["model_base"]
+        if args.revision and args.revision != locked_revision:
+            raise ValueError("The requested model revision differs from the course tokenizer revision lock")
+        args.revision = locked_revision
+    args.revision = args.revision or "main"
     rows = {k: read_rows(v) for k, v in paths.items()}
     if len(rows["calibration"]) < 128:
         raise ValueError(f"Calibration manifest has {len(rows['calibration'])} rows; assignment requires 128")
@@ -128,8 +138,9 @@ def main():
     for key, limit in (("calibration", 128), ("development", 32)):
         for i, row in enumerate(rows[key][:limit]):
             ids = tokens_for_row(row, tokenizer)
-            selected[key].append({"id": str(row.get("id", row.get("example_id", i))),
-                                  "source_id": str(row.get("source_id", row.get("document_id", ""))),
+            selected[key].append({"id": str(row.get("id", row.get("source_row", row.get("example_id", i)))),
+                                  "source_id": str(row.get("source_row", row.get("source_id", row.get("document_id", "")))),
+                                  "source_token_offset": row.get("token_offset", 0),
                                   "token_count": len(ids), "used_window": [0, min(512, len(ids))]})
     write_json(out / "selected_data_ids.json", selected)
     model = load_model(args.model_id, args.revision, device)
@@ -142,6 +153,7 @@ def main():
         "limit_hellaswag": args.limit_hellaswag, "latency_repetitions": args.latency_repetitions,
         "attention_backend": "sdpa", "torch": torch.__version__, "transformers": transformers.__version__,
         "huggingface_hub": huggingface_hub.__version__, "data_files": {k: str(v) for k, v in paths.items()},
+        "data_source_revisions": source_lock["revisions"] if source_lock else None,
         "data_sha256": {k: file_sha(v) for k, v in paths.items()},
         "calibration_rows_used": 128, "development_rows_available": len(rows["development"]),
         "calibration_probe_sampling": "one deterministic token activation per each of the 128 fixed calibration sequences; Wanda feature RMS accumulates every token",
@@ -149,7 +161,7 @@ def main():
         "calibration_sample_vectors_per_projection": 128,
         "quantizer": {"method": "asymmetric min-max, round-to-nearest, uint8 zero point, FP16 scale",
                       "group_size": GROUP, "group_axis": "input columns", "packing": "little-endian contiguous bitstream, each 128-value group byte-aligned", "scale_bytes": 2, "zero_point_bytes": 1},
-        "hellaswag_scoring": "provided validation IDs; join context and ending with one space, find continuation by tokenizer offsets, and divide its conditional log likelihood by ending character length for acc_norm",
+        "hellaswag_scoring": "official manifest order; lm-evaluation-harness HellaSwag context and text normalization for course rows; tokenize joint prompt and continuation; acc_norm divides by ending character length",
         "perplexity_scoring": "documents/windows separately; nonoverlapping 512-token windows; first token per window excluded; score up to 50,000 targets and report N, mean NLL, PPL",
         "execution_caveat": "compressed weights are reconstructed to FP16 for evaluation; latency and GPU memory are dense FP16 execution, not compressed-kernel performance",
         "checkpoint_policy": "no compressed model checkpoints written; HF cache contains the one source checkpoint",
@@ -165,6 +177,7 @@ def main():
         and prior_config.get("transformers") == config["transformers"]
         and prior_config.get("huggingface_hub") == config["huggingface_hub"]
         and prior_config.get("data_sha256") == config["data_sha256"]
+        and prior_config.get("data_source_revisions") == config["data_source_revisions"]
         and prior_config.get("limit_hellaswag") == config["limit_hellaswag"]
         and prior_config.get("latency_repetitions") == config["latency_repetitions"]
     )
@@ -173,6 +186,8 @@ def main():
             "Existing outputs were produced with different code/model/data/settings. "
             "Use a fresh --output-dir so result files are not mixed."
         )
+    if source_lock:
+        write_json(out / "local_source_revisions.json", source_lock)
     write_json(out / "run_config.json", config)
 
     # Baseline and calibration profile use one loaded source model; samples are small and held in host memory.

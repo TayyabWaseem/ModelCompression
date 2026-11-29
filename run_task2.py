@@ -23,11 +23,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--part", choices=("A", "B", "C", "all", "export"), default="all")
     parser.add_argument("--out", default="outputs/task2")
-    parser.add_argument("--mqar-adapter")
-    parser.add_argument("--test-seed", type=int)
-    parser.add_argument("--dev-seed", type=int, default=8304)
+    parser.add_argument("--course-root", default="data/atml-pa4-datasets")
     parser.add_argument("--max-new-runs", type=int, default=0, help="Part B runs to finish this session, 0 for all")
-    parser.add_argument("--allow-reference-mqar", action="store_true")
     parser.add_argument("--retrieval")
     parser.add_argument("--model", default="Qwen/Qwen2.5-1.5B-Instruct")
     parser.add_argument("--revision", default="main")
@@ -40,6 +37,11 @@ def main():
         return
     if not torch.cuda.is_available():
         raise RuntimeError("Choose a CUDA GPU in Kaggle")
+    course_root = Path(args.course_root)
+    args.course_generator = course_root / "scripts" / "mqar_generator.py"
+    args.course_dev = course_root / "data" / "mqar" / "mqar_development.jsonl.gz"
+    args.course_test = course_root / "data" / "mqar" / "mqar_test.jsonl.gz"
+    args.retrieval = args.retrieval or course_root / "data" / "kv_retrieval" / "kv_retrieval_cases.jsonl.gz"
     try:
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     except (OSError, subprocess.CalledProcessError):
@@ -48,14 +50,15 @@ def main():
               "transformers": transformers.__version__, "gpu": torch.cuda.get_device_name(),
               "smoke": args.smoke, "cuda": torch.version.cuda}
     signatures = {
-        "A": {},
-        "B": {"adapter_sha256": sha(args.mqar_adapter), "test_seed": args.test_seed,
-              "reference_generator": args.allow_reference_mqar, "dev_seed": args.dev_seed},
-        "C": {"retrieval_sha256": sha(args.retrieval), "model": args.model, "revision": args.revision},
+        "A": lambda: {},
+        "B": lambda: {"generator_sha256": sha(args.course_generator), "dev_sha256": sha(args.course_dev),
+                      "test_sha256": sha(args.course_test), "course_master_seed": 6304,
+                      "training_index_stride_per_seed": 1_000_000},
+        "C": lambda: {"retrieval_sha256": sha(args.retrieval), "model": args.model, "revision": args.revision},
     }
     for part in ("ABC" if args.part == "all" else args.part):
         cfg_path = root / f"part_{part}_config.json"
-        effective = dict(config, **signatures[part])
+        effective = dict(config, **signatures[part]())
         if cfg_path.exists() and json.loads(cfg_path.read_text(encoding="utf-8")) != effective:
             raise RuntimeError(f"Part {part} settings changed. Use a fresh output folder.")
         cfg_path.write_text(json.dumps(effective, indent=2), encoding="utf-8")

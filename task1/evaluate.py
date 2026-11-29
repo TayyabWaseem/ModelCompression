@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from typing import Any
 
@@ -20,28 +21,38 @@ def perplexity(model, tokenizer, rows, device, scored_limit=50_000, window=512):
     total_nll = 0.0
     total_tokens = 0
     used_sequences = []
-    for doc_id, doc_ids in token_sequences(rows, tokenizer):
-        for start in range(0, len(doc_ids), window):
-            chunk = doc_ids[start:start + window]
-            remaining = scored_limit - total_tokens
-            if remaining <= 0:
-                break
-            # The first token of every independent, non-overlapping window is context only.
-            chunk = chunk[: min(window, remaining + 1)]
-            if len(chunk) < 2:
-                continue
-            x = torch.tensor(chunk, dtype=torch.long, device=device)[None, :]
-            logits = model(input_ids=x, use_cache=False).logits[:, :-1].float()
-            labels = x[:, 1:]
-            nll = torch.nn.functional.cross_entropy(
-                logits.reshape(-1, logits.shape[-1]), labels.reshape(-1), reduction="sum"
-            )
-            n = labels.numel()
-            total_nll += float(nll.item())
-            total_tokens += n
-            used_sequences.append({"id": doc_id, "start": start, "tokens": n, "nll_sum": float(nll.item())})
-        if total_tokens >= scored_limit:
+    locked = bool(rows and "score_target_offsets" in rows[0])
+    if locked:
+        windows = []
+        for row in rows:
+            ids = row["token_ids"]
+            lo, hi = row["score_target_offsets"]
+            if not 1 <= lo < hi <= len(ids) <= window or hi - lo != row["scored_tokens"]:
+                raise ValueError(f"Invalid locked target offsets for source row {row['source_row']}")
+            windows.append((str(row["source_row"]), row["token_offset"], ids[:hi], lo))
+        if sum(len(ids) - lo for _, _, ids, lo in windows) != scored_limit:
+            raise ValueError("The locked windows do not provide the requested scored-token quota")
+    else:
+        windows = [(doc_id, start, ids[start:start + window], 1)
+                   for doc_id, ids in token_sequences(rows, tokenizer)
+                   for start in range(0, len(ids), window)]
+    for doc_id, start, chunk, lo in windows:
+        remaining = scored_limit - total_tokens
+        if remaining <= 0:
             break
+        chunk = chunk[:remaining + lo]
+        if len(chunk) <= lo:
+            continue
+        x = torch.tensor(chunk, dtype=torch.long, device=device)[None, :]
+        logits = model(input_ids=x, use_cache=False).logits[:, lo - 1:-1].float()
+        labels = x[:, lo:]
+        nll = torch.nn.functional.cross_entropy(
+            logits.reshape(-1, logits.shape[-1]), labels.reshape(-1), reduction="sum"
+        ).item()
+        n = labels.numel()
+        total_nll += nll
+        total_tokens += n
+        used_sequences.append({"id": doc_id, "start": start, "tokens": n, "nll_sum": nll})
     if total_tokens != scored_limit:
         raise ValueError(f"Expected {scored_limit} scored tokens, found {total_tokens}; inspect the course manifest")
     mean_nll = total_nll / total_tokens
@@ -52,6 +63,13 @@ def perplexity(model, tokenizer, rows, device, scored_limit=50_000, window=512):
 def _hellaswag_fields(row):
     context = row.get("ctx", row.get("context", row.get("prompt")))
     endings = row.get("endings", row.get("choices"))
+    if {"activity_label", "ctx_a", "ctx_b", "endings"} <= row.keys():
+        # Prompt and WikiHow artifact normalization follow lm-evaluation-harness.
+        def clean(value):
+            value = value.strip().replace(" [title]", ". ")
+            return re.sub(r"\[.*?\]", "", value).replace("  ", " ")
+        context = clean(f"{row['activity_label']}: {row['ctx_a']} {row['ctx_b'].capitalize()}")
+        endings = [clean(choice) for choice in endings]
     label = row.get("label", row.get("answer", row.get("gold")))
     if isinstance(endings, dict):
         endings = endings.get("text", endings.get("choices"))
@@ -62,6 +80,11 @@ def _hellaswag_fields(row):
 
 def prepare_hellaswag(tokenizer, rows, limit):
     examples = []
+    if rows and "example" in rows[0]:
+        rows = sorted(rows, key=lambda row: row["order"])
+        if len({row["order"] for row in rows}) != len(rows):
+            raise ValueError("Duplicate HellaSwag manifest order")
+        rows = [dict(row["example"], ind=str(row["source_row_index"])) for row in rows]
     for i, row in enumerate(rows[:limit]):
         context, endings, label, ex_id = _hellaswag_fields(row)
         candidates, boundaries = [], []

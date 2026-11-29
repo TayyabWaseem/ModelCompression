@@ -1,9 +1,12 @@
 
 """Packed KV representations and Qwen retrieval experiments."""
 import math
+import gzip
+import json
 import re
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -262,6 +265,27 @@ def encode_case(tokenizer, row):
     return ids[:split], ids[split:], evidence
 
 
+def load_cases(path):
+    path = Path(path)
+    opener = gzip.open if path.suffix == ".gz" else open
+    with opener(path, "rt", encoding="utf-8") as stream:
+        rows = [json.loads(line) for line in stream if line.strip()]
+    for row in rows:
+        if "user_text" not in row:
+            yield row
+            continue
+        prompt = row["user_text"]
+        context, marker, question = prompt.rpartition("\nQUESTION_BEGIN\n")
+        if not marker or not question.strip():
+            raise ValueError(f"Missing QUESTION_BEGIN marker in {row['id']}")
+        start, end = row["evidence_char_start"], row["evidence_char_end"]
+        if not 0 <= start < end <= len(context) or prompt[start:end] != row["evidence_text"]:
+            raise ValueError(f"Invalid frozen evidence span in {row['id']}")
+        yield {"id": row["id"], "context": context, "user_content": prompt, "answer": row["code"],
+               "evidence_span": (start, end), "context_tokens": row["target_tokens"],
+               "evidence_position": row["position"], "distractors": row["distractors"]}
+
+
 def pack_benchmarks(model, output, smoke):
     heads = model.config.num_key_value_heads
     dim = getattr(model.config, "head_dim", model.config.hidden_size // model.config.num_attention_heads)
@@ -292,12 +316,9 @@ def pack_benchmarks(model, output, smoke):
 def run(output, args, completed=()):
     from collections import Counter
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    import json
-    from pathlib import Path
-
     if not args.retrieval:
         raise ValueError("Part C requires the staff retrieval JSONL and evidence annotations")
-    rows = [json.loads(line) for line in Path(args.retrieval).read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = list(load_cases(args.retrieval))
     cells = Counter((int(r["context_tokens"]), r["evidence_position"], int(r["distractors"])) for r in rows)
     expected = {(length, pos, n): 10 for length in (2048, 4096) for pos in ("start", "middle", "end") for n in (0, 2, 8)}
     if not args.smoke and (cells != expected or len({r["id"] for r in rows}) != 180):

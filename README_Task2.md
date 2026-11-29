@@ -3,16 +3,22 @@
 
 Import `kaggle_task2.ipynb`, select a GPU, and set the inputs in the configuration cell. The notebook clones this repository and produces `PA4_Task2_results.zip` in the Kaggle output files. It includes CSVs, figures, raw metric logs, settings, file hashes, and the final MQAR weights required by the manual. Archive results before ending a session. A resumed run reuses completed MQAR runs and completed retrieval prompts. An interrupted MQAR run starts again from its seed unless its final weights were already saved.
 
-## Course inputs for the full run
+## Course inputs
 
-- Part A generates its prescribed tensors locally and needs no data input.
-- Part B needs the staff MQAR generator and its development and final-test seed configuration. Set `MQAR_ADAPTER` to a Kaggle input Python module that imports the staff generator and exposes `generate(rng, n, k, regime)`. It must return four arrays: token IDs of shape `(n, 256)`, query positions, source-value positions, and answer IDs of shape `(n, k)`. Positions are zero-based and regimes are `near`, `far`, and `mixed`. Set `DEV_SEED` and `TEST_SEED` to the course values. The in-repo generator is for smoke runs or an explicitly labeled protocol reproduction.
-- Part C needs the staff retrieval JSONL. Point `RETRIEVAL_JSONL` to it. The reader expects one row per prompt with `id`, `context`, `question`, `answer` (a five-digit string), `evidence_span` (zero-based half-open character offsets in context), `context_tokens` (the 2048 or 4096 factor), `evidence_position` (start, middle, end), and `distractors` (0, 2, or 8). Preserve staff formatting by passing `formatted_prompt`, `messages`, or `user_content` when provided. If staff field names differ or evidence is in a separate file, adapt the schema and preserve the original prompt wording, IDs, and span coordinates. No staff files were available here to verify their schema.
-- Part C defaults to the public Qwen2.5-1.5B-Instruct source checkpoint. Set `MODEL` to the directory of an attached copy to load locally. One source checkpoint is sufficient.
+The notebook checks out the [staff data repository](https://github.com/AbDu11aHHH/atml-pa4-datasets) at `6a0a9ec`. Part A uses synthetic Q/K/V tensors. Part B calls the staff generator for training and loads all 2,304 frozen development and 9,216 frozen test sequences. Training seed offsets partition the indexed training stream, with the same index schedule for matched architectures. Part C reads all 180 bundled retrieval prompts and splits off the question at `QUESTION_BEGIN` while preserving the complete user text and character evidence spans. The notebook needs no manually uploaded manifests or MQAR seeds.
+
+Part C downloads the public Qwen2.5-1.5B-Instruct checkpoint by default. Set `MODEL` to an attached copy to reuse local weights. `COURSE_ROOT` can point to a previously cloned course repository.
 
 ## Runtime on a single T4
 
-Allow roughly **3–8 hours** after setup as a planning estimate. Part A is roughly 5–20 minutes. Part B is roughly 2–6.5 hours across 42 training runs (189,000 updates) and evaluations, assuming approximately 35–100 ms per update on average. Part C is roughly 20–60 minutes for 180 paired prompts with six policies and packed-cache microbenchmarks. Actual times depend on SDPA dispatch, the staff generator, cache packing, and generated lengths. Each MQAR run prints a time estimate at update 100 and records wall time in its training CSV.
+| Part | Planning estimate after setup |
+|---|---:|
+| A: exact attention | 5–20 min |
+| B: MQAR training, evaluation and operator sweep | 3.5–8.5 hr |
+| C: KV retrieval and packed-cache microbenchmarks | 20–60 min |
+| Full Task 2 | About 4–10 hr |
+
+Part B requires 42 runs and 189,000 optimizer updates. On the local CPU, the staff generator took about 1.2 ms per example over a mixed sample of the three loads, equivalent to roughly 38 ms per 32-example batch before overlap. The runner prefetches one chunk while the GPU trains. Kaggle CPU speed and GPU throughput both affect elapsed time. Each MQAR run prints a time estimate at update 100 and records wall time in its training CSV. These ranges are planning estimates, not Kaggle measurements.
 
 If the session window is short, set `PARTS` to `A`, `B`, or `C`. Set `MAX_NEW_MQAR_RUNS` to a positive number to stop after that many additional training runs and archive progress. Reattach the ZIP as a Kaggle Input and set `PREVIOUS_ZIP` to use it in another session with the same inputs, code revision, GPU type and package versions. Smoke runs use a separate output folder and reduce lengths, repetitions and updates.
 

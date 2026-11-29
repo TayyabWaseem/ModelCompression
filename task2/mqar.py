@@ -1,9 +1,11 @@
 
 """MQAR training, controls, and final evaluation."""
 import importlib.util
+import gzip
+import json
 import math
-import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -23,40 +25,61 @@ RUNS = ([("dense", k, "mixed") for k in LOADS] + [("dense", 16, "near")]
         + [("dilated", k, "mixed") for k in (4, 16)] + [("curriculum", 16, "mixed")])
 
 
-def reference_generate(rng, n, k, regime):
-    """Optional protocol implementation for smoke runs or explicitly labeled fallback runs."""
-    tokens = rng.integers(2, 64, (n, 256))
-    keys = rng.random((n, 64)).argsort(axis=1)[:, :k] + 64
-    values = rng.random((n, 64)).argsort(axis=1)[:, :k] + 128
-    tokens[:, :2*k:2], tokens[:, 1:2*k:2] = keys, values
-    order = rng.random((n, k)).argsort(axis=1)
-    source = 2 * order + 1
-    lo = np.maximum(2*k, source + (128 if regime == "far" else 1))
-    hi = np.minimum(255, source + (62 if regime == "near" else 250 if regime == "far" else 254))
-    query = np.empty((n, k), dtype=np.int64)
-    for i in range(k):
-        pos = rng.integers(lo[:, i], hi[:, i] + 1)
-        collision = (query[:, :i] == pos[:, None]).any(axis=1)
-        while collision.any():
-            pos[collision] = rng.integers(lo[collision, i], hi[collision, i] + 1)
-            collision = (query[:, :i] == pos[:, None]).any(axis=1)
-        query[:, i] = pos
-    ix = np.arange(n)[:, None]
-    tokens[ix, query] = keys[ix, order]
-    return tokens, query, source, values[ix, order]
-
-
-def generator(path, allow_reference):
-    if not path:
-        if not allow_reference:
-            raise ValueError("Part B requires the course MQAR generator adapter. See README_Task2.md.")
-        return reference_generate
-    adapter = Path(path).resolve()
-    sys.path.insert(0, str(adapter.parent))
-    spec = importlib.util.spec_from_file_location("course_mqar_adapter", adapter)
+def generator(path):
+    spec = importlib.util.spec_from_file_location("course_mqar_generator", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.generate
+    return module
+
+
+def course_arrays(rows):
+    return tuple(np.asarray([row[field] for row in rows], dtype=np.int64)
+                 for field in ("tokens", "query_positions", "source_positions", "answer_ids"))
+
+
+def course_split(path, split, validate, smoke=False):
+    grouped = {(k, r): [] for k in LOADS for r in REGIMES}
+    expected = 1024 if split == "test" else 256
+    seen = set()
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        for line in f:
+            row = json.loads(line)
+            if row["split"] != split or row["id"] in seen:
+                raise ValueError(f"Unexpected or duplicate MQAR row {row['id']}")
+            seen.add(row["id"])
+            validate(row)
+            grouped[row["K"], row["regime"]].append(row)
+    result = {}
+    for (k, regime), rows in grouped.items():
+        if len(rows) != expected:
+            raise ValueError(f"{split} K={k} {regime}: expected {expected} rows, found {len(rows)}")
+        rows = rows[:32] if smoke else rows
+        result[k, regime] = ([r["id"] for r in rows], validated(course_arrays(rows), len(rows), k, regime))
+    return result
+
+
+def training_batches(course, seed, k, regime, direction, steps):
+    """Prefetch one CPU chunk while the GPU works on the current chunk."""
+    def build(start, stop, current):
+        n = (stop - start) * 32
+        first = (seed - SEEDS[0]) * 1_000_000 + start * 32
+        return course_arrays([course.make_example("train", k, current, j) for j in range(first, first + n)])
+
+    chunks = []
+    start = 0
+    while start < steps:
+        early = direction and start < 1500
+        stop = min(start + 32, 1500 if early else steps, steps)
+        chunks.append((start, stop, direction if early else regime))
+        start = stop
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(build, *chunks[0])
+        for i in range(len(chunks)):
+            batch = pending.result()
+            if i + 1 < len(chunks):
+                pending = worker.submit(build, *chunks[i + 1])
+            x, q, _, y = tensors(batch)
+            yield from zip(x.split(32), q.split(32), y.split(32))
 
 
 def validated(batch, n, k, regime):
@@ -69,14 +92,14 @@ def validated(batch, n, k, regime):
     checks = {
         "shapes": x.shape == (n, 256) and query.shape == source.shape == y.shape == (n, k),
         "query_slots": ((query >= 2*k) & (query < 256)).all() and (query_mask.sum(1) == k).all(),
-        "source_slots": (np.sort(source, axis=1) == np.arange(1, 2*k, 2)).all(),
+        "source_slots": (np.sort(source, axis=1) == np.arange(0, 2*k, 2)).all(),
         "key_value_ranges": ((keys >= 64) & (keys < 128)).all() and ((values >= 128) & (values < 192)).all(),
         "unique_pairs": (np.diff(np.sort(keys, axis=1), axis=1) != 0).all()
                         and (np.diff(np.sort(values, axis=1), axis=1) != 0).all(),
-        "query_answers": (x[ix, query] == x[ix, source - 1]).all() and (x[ix, source] == y).all(),
+        "query_answers": (x[ix, query] == x[ix, source]).all() and (x[ix, source + 1] == y).all(),
         "filler_range": ((x[:, 2*k:][~query_mask[:, 2*k:]] >= 2) &
                          (x[:, 2*k:][~query_mask[:, 2*k:]] <= 63)).all(),
-        "distance": (d > 0).all() and (regime != "near" or (d < 63).all())
+        "distance": (d > 0).all() and (regime != "near" or (d < 64).all())
                     and (regime != "far" or ((d >= 128).all() and (d <= 250).all() and (d % 4 != 0).any())),
     }
     if not all(checks.values()):
@@ -146,28 +169,23 @@ def assess(model, dataset, kind):
 
 
 def run(output, root, args, finished=()):
-    gen = generator(args.mqar_adapter, args.smoke or args.allow_reference_mqar)
-    if not args.smoke and args.test_seed is None:
-        raise ValueError("Pass the course final-test seed with --test-seed")
-    test_seed = args.test_seed if args.test_seed is not None else 9304
-    if test_seed in (*SEEDS, args.dev_seed) or args.dev_seed in SEEDS:
-        raise ValueError("Test seed overlaps the disjoint train/development streams")
-    n = 32 if args.smoke else 1024
-    def datasets(seed, count):
-        rng = np.random.default_rng(seed)
-        return {(k, r): tensors(validated(gen(rng, count, k, r), count, k, r)) for k in LOADS for r in REGIMES}
+    course = generator(args.course_generator)
+    dev_rows = course_split(args.course_dev, "development", course.validate, args.smoke)
+    test_rows = course_split(args.course_test, "test", course.validate, args.smoke)
+    dev = {key: tensors(batch) for key, (_, batch) in dev_rows.items()}
+    test = {key: tensors(batch) for key, (_, batch) in test_rows.items()}
     for k in LOADS:
         for regime in REGIMES:
-            x, query, source, y = validated(gen(np.random.default_rng(1304), 128, k, regime), 128, k, regime)
+            x, query, source, y = validated(course_arrays([course.make_example("train", k, regime, i)
+                                        for i in range(128)]), 128, k, regime)
             output("mqar_invariants", {"load": k, "regime": regime, "distance_min": int((query-source).min()),
                                        "distance_max": int((query-source).max()), "valid": True})
-    dev = datasets(args.dev_seed, 32 if args.smoke else 128)
-    test = datasets(test_seed, n)
-    for (k, regime), (_, q, s, y) in test.items():
-        for i, (queries, sources, values) in enumerate(zip(q.tolist(), s.tolist(), y.tolist())):
+    for (k, regime), (ids, (_, q, s, y)) in test_rows.items():
+        for case_id, queries, sources, values in zip(ids, q, s, y):
             for query, source, value in zip(queries, sources, values):
-                output("mqar_test_queries", {"load": k, "regime": regime, "sequence": i, "source": source,
-                                             "query": query, "answer": value, "distance": query-source})
+                output("mqar_test_queries", {"load": k, "regime": regime, "sequence": case_id,
+                                             "source": int(source), "query": int(query), "answer": int(value),
+                                             "distance": int(query-source)})
     root = Path(root)
     weights = root / "checkpoints"
     weights.mkdir(exist_ok=True)
@@ -197,7 +215,6 @@ def run(output, root, args, finished=()):
             if not already_finished and args.max_new_runs and new_runs >= args.max_new_runs:
                 return False
             torch.manual_seed(seed)
-            rng = np.random.default_rng(seed)
             model = Recall().cuda()
             meta = {"run": tag, "architecture": arch, "train_load": k, "train_regime": train_regime, "seed": seed}
             meta["trainable_parameters"] = sum(p.numel() for p in model.parameters())
@@ -214,14 +231,8 @@ def run(output, root, args, finished=()):
                 loss_acc = torch.zeros((), device="cuda")
                 count = 0
                 overflow_retries = 0
-                chunk = None
-                for step in range(1, steps + 1):
-                    regime = direction if direction and step <= 1500 else train_regime
-                    if chunk is None or offset == len(chunk[0]) or regime != current:
-                        chunk = tensors(gen(rng, 32 * 16, k, regime))
-                        offset, current = 0, regime
-                    x, q, _, y = (item[offset:offset+32] for item in chunk)
-                    offset += 32
+                batches = training_batches(course, seed, k, train_regime, direction, steps)
+                for step, (x, q, y) in enumerate(batches, 1):
                     scale = step / 200 if step <= 200 else 1 - .85 * (step - 200) / 4300
                     opt.param_groups[0]["lr"] = 8e-4 * scale
                     for attempt in range(8):

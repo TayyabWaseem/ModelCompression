@@ -1,6 +1,7 @@
 """Load the fixed course manifests without downloading or copying raw data."""
 from __future__ import annotations
 
+import gzip
 import json
 from numbers import Integral
 from pathlib import Path
@@ -14,12 +15,34 @@ ALIASES = {
     "c4": ("c4_validation.jsonl", "c4_val.jsonl", "c4_validation_manifest.jsonl"),
     "hellaswag": ("hellaswag_validation.jsonl", "hellaswag.jsonl", "hellaswag_manifest.jsonl"),
 }
+LOCKED_MANIFESTS = {
+    "calibration": "c4_calibration_locked.jsonl.gz",
+    "development": "c4_development_locked.jsonl.gz",
+    "wikitext": "wikitext2_test_windows_locked.jsonl.gz",
+    "c4": "c4_validation_windows_locked.jsonl.gz",
+    "hellaswag": "hellaswag_val_locked.jsonl.gz",
+}
+
+
+def find_revision_lock(root):
+    root = Path(root)
+    for folder in (root, root / "data", root.parent):
+        lock = folder / "local_source_revisions.json"
+        if lock.is_file():
+            return lock
+    return None
 
 
 def find_manifest(root: str | Path, key: str) -> Path:
     root = Path(root)
     if not root.exists():
         raise FileNotFoundError(f"DATA_ROOT does not exist: {root}")
+    for folder in (root, root / "public_locked", root / "data" / "public_locked"):
+        path = folder / LOCKED_MANIFESTS[key]
+        if path.is_file():
+            return path
+    if (root / "scripts" / "setup_data.py").is_file():
+        raise FileNotFoundError(f"Missing {LOCKED_MANIFESTS[key]}. Run the course scripts/setup_data.py --public.")
     aliases = ALIASES[key]
     for name in aliases:
         hit = root / name
@@ -53,8 +76,9 @@ def find_manifest(root: str | Path, key: str) -> Path:
 
 def read_rows(path: str | Path) -> list[dict[str, Any]]:
     path = Path(path)
-    if path.suffix.lower() == ".jsonl":
-        with path.open(encoding="utf-8") as f:
+    if path.name.endswith((".jsonl", ".jsonl.gz")):
+        opener = gzip.open if path.suffix == ".gz" else open
+        with opener(path, "rt", encoding="utf-8") as f:
             return [json.loads(line) for line in f if line.strip()]
     if path.suffix.lower() == ".json":
         obj = json.loads(path.read_text(encoding="utf-8"))
