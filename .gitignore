@@ -1,2 +1,10 @@
 # Private working journal; keep out of Git commits.
 journal.md
+
+# Dataset files and generated metrics stay out of source control.
+data/
+outputs/
+__pycache__/
+task1/__pycache__/
+.ipynb_checkpoints/
+.cache/
