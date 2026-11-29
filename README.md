@@ -1,5 +1,7 @@
 # ATML PA4 - Task 1
 
+Task 2 setup and Kaggle instructions are in [README_Task2.md](README_Task2.md).
+
 Compact Kaggle-first implementation for Task 1 of `ATML_PA4.pdf`. It evaluates the required pruning/quantization conditions and writes metrics only. It does **not** save compressed model checkpoints or copy dataset/model files into this repository.
 
 ## Run in Kaggle
