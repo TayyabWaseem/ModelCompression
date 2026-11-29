@@ -39,11 +39,11 @@ def perplexity(model, tokenizer, rows, device, scored_limit=50_000, window=512):
             n = labels.numel()
             total_nll += float(nll.item())
             total_tokens += n
-            used_sequences.append({"id": doc_id, "start": start, "tokens": n})
+            used_sequences.append({"id": doc_id, "start": start, "tokens": n, "nll_sum": float(nll.item())})
         if total_tokens >= scored_limit:
             break
-    if total_tokens == 0:
-        raise ValueError("No target tokens were scored; inspect manifest rows and tokenizer inputs")
+    if total_tokens != scored_limit:
+        raise ValueError(f"Expected {scored_limit} scored tokens, found {total_tokens}; inspect the course manifest")
     mean_nll = total_nll / total_tokens
     return {"n": total_tokens, "mean_nll": mean_nll, "perplexity": math.exp(mean_nll),
             "windows": used_sequences}
@@ -60,48 +60,77 @@ def _hellaswag_fields(row):
     return str(context), [str(x) for x in endings], int(label), str(row.get("ind", row.get("id", "")))
 
 
-@torch.inference_mode()
-def hellaswag(model, tokenizer, rows, device, limit=2000):
-    records = []
-    correct = norm_correct = n = 0
+def prepare_hellaswag(tokenizer, rows, limit):
+    examples = []
     for i, row in enumerate(rows[:limit]):
         context, endings, label, ex_id = _hellaswag_fields(row)
-        context_ids = tokenizer(context, add_special_tokens=False)["input_ids"]
         candidates, boundaries = [], []
         for ending in endings:
-            combined = context + ending
-            all_ids = tokenizer(combined, add_special_tokens=False)["input_ids"]
-            # Boundary merges can alter one token, so use the encoded context length as the continuation boundary.
-            boundary = min(len(context_ids), max(1, len(all_ids) - 1))
-            if len(all_ids) <= boundary:
+            prefix = context.rstrip()
+            encoded = tokenizer(prefix + " " + ending.lstrip(), add_special_tokens=False,
+                                return_offsets_mapping=True)
+            all_ids = encoded["input_ids"]
+            boundary = next((k for k, (_, end) in enumerate(encoded["offset_mapping"])
+                             if end > len(prefix) + 1), len(all_ids))
+            if not 0 < boundary < len(all_ids):
                 raise ValueError(f"Empty HellaSwag continuation for id={ex_id}")
             candidates.append(all_ids)
             boundaries.append(boundary)
-        max_len = max(map(len, candidates))
-        pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else (tokenizer.eos_token_id or 0)
-        batch = torch.full((4, max_len), int(pad_id), dtype=torch.long, device=device)
-        attention = torch.zeros_like(batch)
-        for j, ids in enumerate(candidates):
-            batch[j, :len(ids)] = torch.tensor(ids, dtype=torch.long, device=device)
-            attention[j, :len(ids)] = 1
-        logits = model(input_ids=batch, attention_mask=attention, use_cache=False).logits.float()
-        scores, char_norm = [], []
-        log_probs = torch.log_softmax(logits, dim=-1)
-        for j, (ids, boundary, ending) in enumerate(zip(candidates, boundaries, endings)):
-            end = len(ids)
-            target = batch[j, boundary:end]
-            pred = log_probs[j, boundary - 1:end - 1]
-            lp = pred.gather(-1, target.unsqueeze(-1)).sum().item()
-            scores.append(float(lp))
-            char_norm.append(float(lp) / max(1, len(ending)))
+        examples.append((ex_id or str(i), label, candidates, boundaries, [max(1, len(e)) for e in endings]))
+    return examples
+
+
+@torch.inference_mode()
+def hellaswag(model, tokenizer, examples, device, limit=2000):
+    examples = examples[:limit]
+    if len(examples) != limit:
+        raise ValueError(f"HellaSwag requires {limit} examples, found {len(examples)}")
+    requests = [(i, j, ids, boundary) for i, (_, _, candidates, boundaries, _) in enumerate(examples)
+                for j, (ids, boundary) in enumerate(zip(candidates, boundaries))]
+    requests.sort(key=lambda request: len(request[2]))
+    all_scores = [[0.0] * 4 for _ in examples]
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else (tokenizer.eos_token_id or 0)
+    offset = 0
+    while offset < len(requests):
+        longest = len(requests[min(offset + 31, len(requests) - 1)][2])
+        group = requests[offset:offset + max(1, min(32, 2048 // longest))]
+        offset += len(group)
+        width = len(group[-1][2])
+        ids_batch, attention, batch_indices, positions = [], [], [], []
+        for k, (_, _, ids, boundary) in enumerate(group):
+            ids_batch.append(ids + [pad] * (width - len(ids)))
+            attention.append([1] * len(ids) + [0] * (width - len(ids)))
+            batch_indices.extend([k] * (len(ids) - boundary))
+            positions.extend(range(boundary - 1, len(ids) - 1))
+        batch = torch.tensor(ids_batch, device=device)
+        mask = torch.tensor(attention, device=device)
+        hidden = model.model(input_ids=batch, attention_mask=mask, use_cache=False).last_hidden_state
+        row_index = torch.tensor(batch_indices, device=device)
+        token_index = torch.tensor(positions, device=device)
+        # The language modeling head only needs to score the continuation positions.
+        losses = []
+        for start in range(0, len(positions), 256):
+            selected = slice(start, start + 256)
+            r, p = row_index[selected], token_index[selected]
+            logits = model.lm_head(hidden[r, p]).float()
+            losses.append(torch.nn.functional.cross_entropy(logits, batch[r, p + 1], reduction="none"))
+        chunks = torch.cat(losses).split([len(ids) - boundary for _, _, ids, boundary in group])
+        scores = torch.stack([-part.sum() for part in chunks]).tolist()
+        for (i, j, _, _), score in zip(group, scores):
+            all_scores[i][j] = score
+
+    records = []
+    correct = norm_correct = 0
+    for (ex_id, label, _, _, lengths), scores in zip(examples, all_scores):
+        char_norm = [score / length for score, length in zip(scores, lengths)]
         pred = max(range(4), key=scores.__getitem__)
         pred_norm = max(range(4), key=char_norm.__getitem__)
         correct += int(pred == label)
         norm_correct += int(pred_norm == label)
-        n += 1
-        records.append({"id": ex_id or str(i), "label": label, "scores": scores,
+        records.append({"id": ex_id, "label": label, "scores": scores,
                         "char_normalized_scores": char_norm, "prediction": pred,
                         "prediction_char_norm": pred_norm})
+    n = len(records)
     return {"n": n, "accuracy": correct / max(1, n), "accuracy_char_norm": norm_correct / max(1, n),
             "examples": records}
 
@@ -116,20 +145,20 @@ def latency_profile(model, tokenizer, device, repetitions=5):
     for length in (512, 2048):
         ids = torch.full((1, length), int(token_id), dtype=torch.long, device=device)
         for _ in range(1):
-            model(input_ids=ids, use_cache=False)
+            model(input_ids=ids, use_cache=True, logits_to_keep=1)
         _sync(device)
         times = []
         for _ in range(repetitions):
             _sync(device)
             t0 = time.perf_counter()
-            model(input_ids=ids, use_cache=False)
+            model(input_ids=ids, use_cache=True, logits_to_keep=1)
             _sync(device)
             times.append(time.perf_counter() - t0)
         result[f"prefill_{length}_seconds_median"] = sorted(times)[len(times) // 2]
     prompt = torch.full((1, 512), int(token_id), dtype=torch.long, device=device)
     # One prefill, followed by cached one-token decode steps. Never saves generated outputs.
     def prefill():
-        out = model(input_ids=prompt, use_cache=True)
+        out = model(input_ids=prompt, use_cache=True, logits_to_keep=1)
         return out.past_key_values, out.logits[:, -1].argmax(dim=-1, keepdim=True)
 
     def decode_steps(past, nxt):

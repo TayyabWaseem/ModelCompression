@@ -2,13 +2,11 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import gc
 import hashlib
 import json
 import os
 import random
-import sys
 import subprocess
 import time
 from pathlib import Path
@@ -26,7 +24,8 @@ from task1.compression import (
     wanda_score_histograms,
 )
 from task1.data import find_manifest, read_rows, tokens_for_row
-from task1.evaluate import hellaswag, latency_profile, perplexity
+from task1.evaluate import hellaswag, latency_profile, perplexity, prepare_hellaswag
+from task1.reporting import export_results
 
 MODEL_ID = "Qwen/Qwen2.5-1.5B"
 
@@ -117,6 +116,7 @@ def main():
         raise ValueError(f"Development manifest has {len(rows['development'])} rows; assignment requires 32")
 
     tokenizer = AutoTokenizer.from_pretrained(args.model_id, revision=args.revision, use_fast=True)
+    hs_examples = prepare_hellaswag(tokenizer, rows["hellaswag"], args.limit_hellaswag)
     try:
         code_revision = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True,
@@ -149,7 +149,7 @@ def main():
         "calibration_sample_vectors_per_projection": 128,
         "quantizer": {"method": "asymmetric min-max, round-to-nearest, uint8 zero point, FP16 scale",
                       "group_size": GROUP, "group_axis": "input columns", "packing": "little-endian contiguous bitstream, each 128-value group byte-aligned", "scale_bytes": 2, "zero_point_bytes": 1},
-        "hellaswag_scoring": "provided validation IDs; tokenize ctx+ending, score continuation conditional log likelihood; acc_norm divides by character length",
+        "hellaswag_scoring": "provided validation IDs; join context and ending with one space, find continuation by tokenizer offsets, and divide its conditional log likelihood by ending character length for acc_norm",
         "perplexity_scoring": "documents/windows separately; nonoverlapping 512-token windows; first token per window excluded; score up to 50,000 targets and report N, mean NLL, PPL",
         "execution_caveat": "compressed weights are reconstructed to FP16 for evaluation; latency and GPU memory are dense FP16 execution, not compressed-kernel performance",
         "checkpoint_policy": "no compressed model checkpoints written; HF cache contains the one source checkpoint",
@@ -186,6 +186,7 @@ def main():
         parameter_aliases.setdefault(param.data_ptr(), []).append(pname)
     unique_params_for_inventory = {p.data_ptr(): p for p in model.parameters()}
     config["total_unique_parameters"] = sum(p.numel() for p in unique_params_for_inventory.values())
+    del unique_params_for_inventory, param
     config["tied_parameter_name_groups"] = [names for names in parameter_aliases.values() if len(names) > 1]
     config["eligible_projection_inventory"] = [
         {"name": u.name, "block": u.block, "shape_out_in": list(u.weight.shape),
@@ -207,7 +208,10 @@ def main():
             "wikitext": perplexity(model, tokenizer, rows["wikitext"], device),
             "c4": perplexity(model, tokenizer, rows["c4"], device),
         }
-        baseline_hs = hellaswag(model, tokenizer, rows["hellaswag"], device, limit=args.limit_hellaswag)
+        baseline_ppl_seconds = time.perf_counter() - baseline_started
+        hs_started = time.perf_counter()
+        baseline_hs = hellaswag(model, tokenizer, hs_examples, device, limit=args.limit_hellaswag)
+        baseline_hs_seconds = time.perf_counter() - hs_started
         eval_peak = int(torch.cuda.max_memory_allocated(device))
         torch.cuda.reset_peak_memory_stats(device)
         baseline_latency = latency_profile(model, tokenizer, device, args.latency_repetitions)
@@ -219,6 +223,8 @@ def main():
             "resources": baseline_latency, "projections": len(units),
             "baseline_measurement_wall_seconds": time.perf_counter() - baseline_started,
             "calibration_collection_wall_seconds": calibration_seconds,
+            "perplexity_wall_seconds": baseline_ppl_seconds,
+            "hellaswag_wall_seconds": baseline_hs_seconds,
         }
         write_json(baseline_path, baseline_result)
 
@@ -237,10 +243,7 @@ def main():
         pcurve = pruning_curves(units)
         p3_rates = {str(s): allocate_sparsity(units, pcurve, s) for s in (0.50, 0.75)}
         qcurve = quant_error_curves(units)
-        unique_params = list(model.parameters())
-        dense_total = sum(p.numel() * p.element_size() for p in {p.data_ptr(): p for p in unique_params}.values())
-        eligible_dense = sum(u.weight.numel() * u.weight.element_size() for u in units)
-        noneligible = dense_total - eligible_dense
+        noneligible = baseline_storage["noneligible_bytes"]
         q3_assignments = {}
         q3_budget_bytes = {}
         q3_expected_bytes = {}
@@ -271,13 +274,23 @@ def main():
     gc.collect()
     torch.cuda.empty_cache()
     conditions = make_conditions(p3_rates, q3_assignments)
+    full_hs_names = {"p1_s50", "p2_s50", "p3_s50", "q1_int4", "q1_int3", "q2_int4", "q2_int3",
+                     "q3_budget_int4", "q3_budget_int3"}
     if args.only:
         wanted = set(args.only.split(","))
         conditions = [c for c in conditions if c["name"] in wanted]
-        unknown = wanted - {c["name"] for c in conditions}
+        unknown = wanted - {"baseline"} - {c["name"] for c in conditions}
         if unknown:
             raise ValueError(f"Unknown condition name(s): {sorted(unknown)}")
 
+    remaining = [c for c in conditions if not (resume_compatible and (out / f"{c['name']}.json").exists())]
+    if "perplexity_wall_seconds" in baseline_result:
+        full_examples = args.limit_hellaswag
+        workload = sum(full_examples if c["name"] in full_hs_names else min(full_examples, 512) for c in remaining)
+        quality_seconds = (len(remaining) * baseline_result["perplexity_wall_seconds"]
+                           + workload / full_examples * baseline_result["hellaswag_wall_seconds"])
+        print(f"Estimated remaining scoring: {quality_seconds / 60:.1f} min at measured baseline throughput "
+              "(plus compression, model reloads and latency benchmarks).", flush=True)
     for ci, condition in enumerate(conditions, 1):
         name = condition["name"]
         condition_started = time.perf_counter()
@@ -288,6 +301,7 @@ def main():
         print(f"[{ci}/{len(conditions)}] running {name}", flush=True)
         model = load_model(args.model_id, args.revision, device)
         units = fresh_units(model, saved)
+        compression_started = time.perf_counter()
         mask_counts = None
         bit_map = None
         awq_alpha = None
@@ -335,13 +349,14 @@ def main():
             achieved = 0.0
 
         del units
+        torch.cuda.synchronize(device)
+        compression_seconds = time.perf_counter() - compression_started
         torch.cuda.reset_peak_memory_stats(device)
         ppl = {"wikitext": perplexity(model, tokenizer, rows["wikitext"], device),
                "c4": perplexity(model, tokenizer, rows["c4"], device)}
-        full_hellaswag = (condition["kind"] == "baseline" or
-                          condition["name"] in {"p1_s50", "p2_s50", "q1_int4", "q1_int3", "q2_int4", "q2_int3"})
+        full_hellaswag = name in full_hs_names
         hs_limit = min(args.limit_hellaswag, 2000 if full_hellaswag else 512)
-        hs = hellaswag(model, tokenizer, rows["hellaswag"], device, limit=hs_limit)
+        hs = hellaswag(model, tokenizer, hs_examples, device, limit=hs_limit)
         eval_peak = int(torch.cuda.max_memory_allocated(device))
         torch.cuda.reset_peak_memory_stats(device)
         latency = latency_profile(model, tokenizer, device, args.latency_repetitions)
@@ -363,72 +378,14 @@ def main():
                 ({k: v["calibration_output_mse"] for k, v in mask_counts.items()} if mask_counts else None),
             "quantization_details_by_projection": quant_details,
             "condition_wall_seconds": time.perf_counter() - condition_started,
+            "compression_wall_seconds": compression_seconds,
         }
         write_json(result_path, result)
         del model
         gc.collect()
         torch.cuda.empty_cache()
 
-    # Compact index; per-example candidate scores and exact PPL counts remain in individual JSON files.
-    summary = []
-    for path in sorted(out.glob("*.json")):
-        if path.name in {"run_config.json", "adaptive_allocations.json"}:
-            continue
-        obj = json.loads(path.read_text(encoding="utf-8"))
-        if "condition" not in obj:
-            continue
-        summary.append({
-            "condition": obj.get("condition"),
-            "eligible_sparsity": obj.get("achieved_eligible_sparsity", 0.0),
-            "nominal_bits_per_eligible_weight": obj.get("nominal_bits_per_eligible_weight"),
-            "sparse_representation_bits_per_eligible_weight": obj.get("sparse_representation_bits_per_eligible_weight"),
-            "packed_or_sparse_bytes": obj.get("storage", {}).get("packed_total_bytes",
-                obj.get("storage", {}).get("sparse_estimate_total_bytes", obj.get("storage", {}).get("dense_fp16_bytes"))),
-            "wikitext_n": obj.get("perplexity", {}).get("wikitext", {}).get("n"),
-            "wikitext_ppl": obj.get("perplexity", {}).get("wikitext", {}).get("perplexity"),
-            "c4_n": obj.get("perplexity", {}).get("c4", {}).get("n"),
-            "c4_ppl": obj.get("perplexity", {}).get("c4", {}).get("perplexity"),
-            "hellaswag_n": obj.get("hellaswag", {}).get("n"),
-            "hellaswag_accuracy": obj.get("hellaswag", {}).get("accuracy"),
-            "hellaswag_char_norm_accuracy": obj.get("hellaswag", {}).get("accuracy_char_norm"),
-            "decode_64_seconds": obj.get("resources", {}).get("decode_64_after_512_seconds_median"),
-        })
-    if summary:
-        with (out / "summary.csv").open("w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=list(summary[0]))
-            writer.writeheader()
-            writer.writerows(summary)
-        try:
-            import matplotlib.pyplot as plt
-            fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
-            for row in summary:
-                name = row["condition"] or ""
-                if name == "baseline":
-                    color, marker = "black", "*"
-                elif name.startswith(("p1", "p2", "p3")):
-                    color, marker = "tab:blue", "o"
-                elif name.startswith(("q1", "q2", "q3")):
-                    color, marker = "tab:orange", "s"
-                else:
-                    color, marker = "tab:green", "^"
-                size = row.get("packed_or_sparse_bytes")
-                ppl = row.get("wikitext_ppl")
-                sparsity = row.get("eligible_sparsity")
-                if size and ppl:
-                    axes[0].scatter(size / (1024 ** 3), ppl, color=color, marker=marker)
-                    axes[0].annotate(name, (size / (1024 ** 3), ppl), fontsize=6, xytext=(3, 3), textcoords="offset points")
-                if sparsity is not None and ppl and (name == "baseline" or name.startswith(("p1", "p2", "p3"))):
-                    axes[1].scatter(sparsity * 100, ppl, color=color, marker=marker)
-                    axes[1].annotate(name, (sparsity * 100, ppl), fontsize=6, xytext=(3, 3), textcoords="offset points")
-            axes[0].set(xlabel="Serialized/estimated model storage (GiB)", ylabel="WikiText-2 perplexity", title="Quality vs storage")
-            axes[1].set(xlabel="Eligible-weight sparsity (%)", ylabel="WikiText-2 perplexity", title="Pruning quality vs sparsity")
-            for ax in axes:
-                ax.grid(alpha=0.25)
-            fig.tight_layout()
-            fig.savefig(out / "quality_tradeoffs.png", dpi=160)
-            plt.close(fig)
-        except ImportError:
-            print("matplotlib unavailable; skipped optional quality plot", flush=True)
+    export_results(out)
     print(f"Done. Results: {out.resolve()}", flush=True)
 
 

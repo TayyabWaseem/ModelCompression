@@ -77,7 +77,7 @@ def collect_calibration(model, tokenizer, rows, device, max_sequences=128, sampl
             if len(ids) < 2:
                 continue
             with torch.inference_mode():
-                model(input_ids=torch.tensor([ids], device=device), use_cache=False)
+                model.model(input_ids=torch.tensor([ids], device=device), use_cache=False)
     finally:
         for h in handles:
             h.remove()
@@ -97,11 +97,19 @@ def wanda_scores(unit: Unit) -> torch.Tensor:
     return unit.weight.detach().float().abs() * unit.input_rms.to(unit.weight.device)[None, :]
 
 
-def _row_mask(scores: torch.Tensor, sparsity: float) -> torch.Tensor:
+def _row_mask(scores: torch.Tensor, sparsity: float, exact=False) -> torch.Tensor:
     rows, cols = scores.shape
-    k = min(cols, max(0, int(round(sparsity * cols))))
+    if exact:
+        k, extra = divmod(round(sparsity * rows * cols), rows)
+    else:
+        k, extra = min(cols, max(0, round(sparsity * cols))), 0
     mask = torch.ones_like(scores, dtype=torch.bool)
-    if k:
+    if extra:
+        lowest = scores.topk(k + 1, dim=1, largest=False)
+        mask.scatter_(1, lowest.indices[:, :k], False)
+        extra_rows = lowest.values[:, k].topk(extra, largest=False).indices
+        mask[extra_rows, lowest.indices[extra_rows, k]] = False
+    elif k:
         mask.scatter_(1, scores.topk(k, dim=1, largest=False).indices, False)
     return mask
 
@@ -119,7 +127,17 @@ def pruning_curves(units: list[Unit]) -> dict[str, list[float]]:
     curves = {}
     for unit in units:
         score = wanda_scores(unit)
-        curves[unit.name] = [_output_mse(unit, _row_mask(score, s)) for s in SPARSITY_GRID]
+        width = score.shape[1]
+        counts = [round(s * width) for s in SPARSITY_GRID]
+        order = score.argsort(dim=1, stable=True)[:, :max(counts)].contiguous()
+        w = unit.weight.detach().float()
+        x = unit.x_sample.to(device=w.device, dtype=w.dtype)
+        reference = F.linear(x, w)
+        errors = []
+        for count in counts:
+            masked = w.scatter(1, order[:, :count], 0)
+            errors.append((F.linear(x, masked) - reference).square().mean())
+        curves[unit.name] = torch.stack(errors).tolist()
     return curves
 
 
@@ -134,8 +152,10 @@ def wanda_score_histograms(units: list[Unit], bins=64):
             counts = [int(values.numel())] + [0] * (bins - 1)
         else:
             counts = torch.histc(logs, bins=bins, min=low, max=high).to(torch.int64).cpu().tolist()
-        qs = torch.quantile(values, torch.tensor([0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 1.0], device=values.device))
+        stride = math.ceil(values.numel() / 65536)
+        qs = torch.quantile(values[::stride], torch.tensor([0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 1.0], device=values.device))
         result[unit.name] = {"log10_min": low, "log10_max": high, "log10_histogram_counts": counts,
+                             "quantile_sample_stride": stride,
                              "score_quantiles_0_10_25_50_75_90_99_100": qs.cpu().tolist()}
         del values, logs
     return result
@@ -143,10 +163,14 @@ def wanda_score_histograms(units: list[Unit], bins=64):
 
 def allocate_sparsity(units: list[Unit], curves: dict[str, list[float]], target: float) -> dict[str, float]:
     """Greedy projection-level allocation by least calibration error per additional zero."""
-    rates = {u.name: 0.10 for u in units}
     counts = {u.name: u.weight.numel() for u in units}
     def zero_count(unit, rate):
-        return unit.weight.shape[0] * int(round(rate * unit.weight.shape[1]))
+        if rate == 0.10:
+            return math.ceil(rate * counts[unit.name])
+        if rate == 0.85:
+            return math.floor(rate * counts[unit.name])
+        return round(rate * counts[unit.name])
+    rates = {u.name: zero_count(u, 0.10) / counts[u.name] for u in units}
     target_zeros = int(round(target * sum(counts.values())))
     current = sum(zero_count(u, rates[u.name]) for u in units)
     while current < target_zeros:
@@ -168,17 +192,14 @@ def allocate_sparsity(units: list[Unit], curves: dict[str, list[float]], target:
         _, unit, nxt, delta = min(candidates, key=lambda z: z[0])
         remaining = target_zeros - current
         if delta <= remaining:
-            rates[unit.name] = nxt
+            rates[unit.name] = zero_count(unit, nxt) / counts[unit.name]
             current += delta
         else:
-            rows, cols = unit.weight.shape
-            current_per_row = int(round(rates[unit.name] * cols))
-            add_per_row = min(int(round(remaining / rows)), int(round(nxt * cols)) - current_per_row)
-            if add_per_row > 0:
-                rates[unit.name] = min(0.85, (current_per_row + add_per_row + 0.25) / cols)
-                # Recompute globally to account for row-wise integer rounding.
-                current = sum(zero_count(u, rates[u.name]) for u in units)
+            rates[unit.name] = (zero_count(unit, rates[unit.name]) + remaining) / counts[unit.name]
+            current = target_zeros
             break
+    if current != target_zeros:
+        raise ValueError("Unable to assign the requested number of zeroed weights")
     return rates
 
 
@@ -199,7 +220,7 @@ def apply_pruning(units: list[Unit], kind: str, sparsity: float | None = None,
                 keep.scatter_(2, grouped.topk(2, dim=2).indices, True)
                 mask = keep.reshape_as(score)
             else:
-                mask = _row_mask(score, s)
+                mask = _row_mask(score, s, exact=rates is not None)
             calibration_error = _output_mse(unit, mask)
             weight.mul_(mask.to(device=weight.device, dtype=weight.dtype))
             stats[unit.name] = {"sparsity_target": s, "zeros": int((~mask).sum()),
@@ -221,7 +242,7 @@ def _quant_dequant(weight: torch.Tensor, bits: int, scale_in: torch.Tensor | Non
     qmax = (1 << bits) - 1
     lo = blocks.amin(dim=-1, keepdim=True)
     hi = blocks.amax(dim=-1, keepdim=True)
-    scale = ((hi - lo) / qmax).clamp_min(1e-8).to(torch.float16).float()
+    scale = ((hi - lo) / qmax).clamp_min(2 ** -24).to(torch.float16).float()
     zero = torch.round(-lo / scale).clamp(0, qmax).to(torch.uint8).float()
     q = torch.round(blocks / scale + zero).clamp(0, qmax)
     restored = (q - zero) * scale
@@ -263,16 +284,18 @@ def quant_error_curves(units: list[Unit]) -> dict[str, dict[str, float]]:
     curves = {}
     for unit in units:
         curves[unit.name] = {}
+        x = unit.x_sample.to(unit.weight.device, dtype=torch.float32)
+        reference = F.linear(x, unit.weight.detach().float())
+        scales = [(alpha, _awq_scale(unit, alpha).to(dtype=unit.weight.dtype).float())
+                  for alpha in AWQ_ALPHA_GRID]
         for bits in BITS:
             best_err = float("inf")
             best_alpha = AWQ_ALPHA_GRID[0]
-            for alpha in AWQ_ALPHA_GRID:
-                scale = _awq_scale(unit, alpha).to(dtype=unit.weight.dtype).float()
+            for alpha, scale in scales:
                 q, _ = _quant_dequant(unit.weight.detach(), bits, scale)
-                x = unit.x_sample.to(unit.weight.device, dtype=torch.float32)
-                err = (F.linear(x / scale[None, :], q.float()) - F.linear(x, unit.weight.detach().float())).square().mean()
-                if float(err.item()) < best_err:
-                    best_err = float(err.item())
+                error = (F.linear(x / scale[None, :], q.float()) - reference).square().mean().item()
+                if error < best_err:
+                    best_err = error
                     best_alpha = alpha
             curves[unit.name][str(bits)] = best_err
             curves[unit.name][f"alpha_{bits}"] = best_alpha
