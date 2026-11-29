@@ -58,28 +58,50 @@ def course_split(path, split, validate, smoke=False):
     return result
 
 
-def training_batches(course, seed, k, regime, direction, steps):
-    """Prefetch one CPU chunk while the GPU works on the current chunk."""
-    def build(start, stop, current):
-        n = (stop - start) * 32
-        first = (seed - SEEDS[0]) * 1_000_000 + start * 32
-        return course_arrays([course.make_example("train", k, current, j) for j in range(first, first + n)])
+def training_batches(course, seed, k, regime, direction, steps, cache):
+    """Keep the official examples in compact RAM for reuse by matched runs."""
+    block_steps = 32
+
+    def build(block, current):
+        key = (k, current, block)
+        if key not in cache:
+            start = block * block_steps
+            stop = min(start + block_steps, steps)
+            first = (seed - SEEDS[0]) * 1_000_000 + start * 32
+            examples = [course.make_example("train", k, current, i)
+                        for i in range(first, first + (stop-start)*32)]
+            cache[key] = tuple(np.asarray([row[field] for row in examples], dtype=np.uint8)
+                               for field in ("tokens", "query_positions", "answer_ids"))
+        return cache[key]
 
     chunks = []
     start = 0
     while start < steps:
         early = direction and start < 1500
-        stop = min(start + 32, 1500 if early else steps, steps)
-        chunks.append((start, stop, direction if early else regime))
+        block, position = divmod(start, block_steps)
+        stop = min((block+1)*block_steps, 1500 if early else steps, steps)
+        chunks.append((block, direction if early else regime, position*32, (position+stop-start)*32))
         start = stop
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        pending = worker.submit(build, *chunks[0])
-        for i in range(len(chunks)):
-            batch = pending.result()
-            if i + 1 < len(chunks):
-                pending = worker.submit(build, *chunks[i + 1])
-            x, q, _, y = tensors(batch)
-            yield from zip(x.split(32), q.split(32), y.split(32))
+
+    def get(chunk):
+        block, current, lo, hi = chunk
+        return (values[lo:hi] for values in build(block, current))
+
+    def prefetched():
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            pending = worker.submit(get, chunks[0])
+            for i in range(len(chunks)):
+                batch = pending.result()
+                if i + 1 < len(chunks):
+                    pending = worker.submit(get, chunks[i+1])
+                yield batch
+
+    # Skip the worker entirely when every block is already in RAM.
+    batches = (map(get, chunks) if all((k, current, block) in cache for block, current, _, _ in chunks)
+               else prefetched())
+    for batch in batches:
+        x, q, y = (torch.as_tensor(values, device="cuda", dtype=torch.long) for values in batch)
+        yield from zip(x.split(32), q.split(32), y.split(32))
 
 
 def validated(batch, n, k, regime):
@@ -151,7 +173,7 @@ def tensors(batch):
 def assess(model, dataset, kind):
     x, q, source, y = dataset
     predictions, losses = [], []
-    for a, b, target in zip(x.split(32), q.split(32), y.split(32)):
+    for a, b, target in zip(x.split(64), q.split(64), y.split(64)):
         with torch.autocast("cuda", dtype=torch.float16):
             logits = model(a, b, kind)
         predictions.append(logits.argmax(-1))
@@ -203,8 +225,9 @@ def run(output, root, args, finished=()):
     steps = 2 if args.smoke else 4500
     baseline_dev = {}
     new_runs = 0
-    for arch, k, train_regime in (RUNS[:1] if args.smoke else RUNS):
-        for seed in (SEEDS[:1] if args.smoke else SEEDS):
+    for seed in (SEEDS[:1] if args.smoke else SEEDS):
+        cache = {}
+        for arch, k, train_regime in (RUNS[:1] if args.smoke else RUNS):
             tag = f"{arch}_k{k}_{train_regime}_{seed}"
             kind = "dense" if arch == "curriculum" else arch
             ckpt = weights / f"{tag}.pt"
@@ -224,6 +247,7 @@ def run(output, root, args, finished=()):
                 direction = "far" if far < near else "near"
                 output("mqar_intervention", dict(meta, early_regime=direction, baseline_near=near, baseline_far=far,
                        prediction=f"Improve {direction} recall relative to dense mixed; no parameter or state increase"))
+            final_dev = {}
             if not ckpt.exists():
                 opt = torch.optim.AdamW(model.parameters(), lr=8e-4, weight_decay=.01, fused=True)
                 scaler = torch.amp.GradScaler("cuda", init_scale=512)
@@ -231,7 +255,8 @@ def run(output, root, args, finished=()):
                 loss_acc = torch.zeros((), device="cuda")
                 count = 0
                 overflow_retries = 0
-                batches = training_batches(course, seed, k, train_regime, direction, steps)
+                previous_scale = scaler.get_scale()
+                batches = training_batches(course, seed, k, train_regime, direction, steps, cache)
                 for step, (x, q, y) in enumerate(batches, 1):
                     scale = step / 200 if step <= 200 else 1 - .85 * (step - 200) / 4300
                     opt.param_groups[0]["lr"] = 8e-4 * scale
@@ -242,10 +267,12 @@ def run(output, root, args, finished=()):
                         scaler.scale(loss).backward()
                         scaler.unscale_(opt)
                         nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                        previous_scale = scaler.get_scale()
                         scaler.step(opt)
                         scaler.update()
-                        if scaler.get_scale() >= previous_scale:
+                        current_scale = scaler.get_scale()
+                        valid_update = current_scale >= previous_scale
+                        previous_scale = current_scale
+                        if valid_update:
                             break
                         overflow_retries += 1
                     else:
@@ -266,7 +293,10 @@ def run(output, root, args, finished=()):
                         count = 0
                     if step in SETTINGS or step == steps:
                         for r in REGIMES:
-                            output("mqar_learning", dict(meta, update=step, regime=r, **assess(model, dev[k, r], kind)[0]))
+                            metrics = assess(model, dev[k, r], kind)[0]
+                            output("mqar_learning", dict(meta, update=step, regime=r, **metrics))
+                            if step == steps:
+                                final_dev[r] = metrics
                         print(tag, step, f"{time.perf_counter()-start:.0f}s", flush=True)
                 temp = ckpt.with_suffix(".tmp")
                 torch.save({key: value.cpu() for key, value in model.state_dict().items()}, temp)
@@ -274,7 +304,8 @@ def run(output, root, args, finished=()):
             else:
                 model.load_state_dict(torch.load(ckpt, map_location="cpu", weights_only=True))
             if is_intervention_baseline:
-                a, b = (assess(model, dev[k, r], kind)[0] for r in ("near", "far"))
+                a, b = (final_dev[r] if r in final_dev else assess(model, dev[k, r], kind)[0]
+                        for r in ("near", "far"))
                 baseline_dev[seed] = (a["correct"]/a["queries"], b["correct"]/b["queries"])
             if already_finished:
                 continue
